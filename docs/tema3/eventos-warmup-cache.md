@@ -15,15 +15,15 @@ Sabes que tu aplicación ya es multihilo (pool de Tomcat, listeners de RabbitMQ)
 
 ## 💾 Qué es una caché
 
-Una **caché** guarda el resultado de una operación cara (lenta, costosa) para reutilizarlo sin repetir el trabajo. Imagina que tu catálogo de libros quisiera ofrecer un listado con los **libros más baratos** — una consulta que, con un catálogo grande y aplicando ordenación y filtros, tarda un rato en calcularse cada vez.
+Una **caché** guarda el resultado de una operación cara para reutilizarlo sin repetir el trabajo. Imagina que tu catálogo ofrece un listado con los **libros más baratos**: con muchos datos, ordenación y filtros, calcularlo puede llevar un tiempo apreciable.
 
-| Momento | Sin caché | Con caché |
-|---|---|---|
-| 1ª petición | Paga el coste completo | Paga el coste completo, y lo guarda |
-| 2ª petición (nada ha cambiado) | Vuelve a pagar el coste completo | Instantánea — usa lo ya guardado |
-| Justo después de crear/editar/borrar un libro | Paga el coste completo (como siempre) | Paga el coste completo otra vez — la caché ya no vale |
+![Ciclo de consulta, reutilización e invalidación de una caché](img/eventos-warmup-cache/01-ciclo-cache.png)
 
-Esa última fila es el problema que le falta resolver a una caché simple: en cuanto los datos subyacentes cambian, hay que **invalidarla** — borrar el resultado guardado, para que la próxima petición fuerce un recálculo. Pero invalidar sin más solo traslada el problema: la siguiente persona que pida el listado paga otra vez el precio completo, justo la que tuvo la mala suerte de llegar después de una escritura. **Recalentar** una caché es volver a calcular ese resultado por adelantado, nada más invalidarla y antes de que nadie lo pida, para que esa próxima petición reciba el resultado ya listo, sin pagar ningún coste — la fila que le falta a esta tabla.
+*Figura 1. Ciclo de consulta, reutilización e invalidación de una caché. Elaboración propia.*
+
+La primera consulta calcula y guarda el listado. Mientras siga siendo válido, las siguientes reutilizan ese resultado. Al crear, editar o borrar un libro, el listado puede cambiar: **invalidar** consiste en eliminar la entrada guardada para que no se siga reutilizando.
+
+Después de invalidar, la siguiente consulta vuelve a pagar el coste del cálculo. **Recalentar** (*warm-up*) consiste en calcular el resultado por adelantado para que futuras consultas lo encuentren preparado. Ese es el objetivo de la mejora que construiremos entre esta sesión y la siguiente.
 
 ---
 
@@ -38,20 +38,15 @@ Empieza por la mitad más sencilla: guardar y reutilizar. Por dentro, una caché
 
 Tú no escribes ese "compruebo primero, ejecuto si hace falta" en ningún sitio de tu código — es Spring quien lo añade automáticamente en cuanto detecta la anotación, sin que toques el cuerpo del método para nada. Para que lo haga de verdad hace falta un interruptor a nivel de toda la aplicación: `@EnableCaching`, en tu clase principal. Sin él, `@Cacheable`/`@CacheEvict` se quedan ahí escritas pero Spring las ignora por completo, en silencio, sin ningún error que te avise.
 
-!!! tip "Ese interruptor puede romper tests que ya tenías"
-    `@EnableCaching` se activa para **toda** la aplicación, no solo para el método que te interesa cachear. Si ya tenías tests de la capa web (`@WebMvcTest`) de actividades anteriores, es fácil que dejen de arrancar: cargan tu clase principal (y con ella `@EnableCaching`), pero un test de solo el nivel web no trae la autoconfiguración que normalmente aporta el almacén real detrás de la caché — así que Spring no encuentra dónde guardar nada, y el test falla al arrancar el contexto, no al ejecutar ninguna aserción. Es un buen ejemplo de por qué un test "de una sola capa" (como `@WebMvcTest`) sigue arrastrando piezas de configuración global de tu aplicación, aunque no las necesite para lo que está probando.
+!!! tip "La caché y los tests de una sola capa"
+    Si colocas `@EnableCaching` en la clase principal, algunos tests `@WebMvcTest` pueden cargar esa configuración sin disponer de un `CacheManager`. El contexto falla antes de ejecutar las aserciones. La actividad indica cómo aportar un `CacheManager` simulado a esos tests y desactivar la caché en el perfil de integración cuando no sea objeto de la prueba.
 
-```mermaid
-flowchart TD
-    A["Alguien llama a getLibrosBaratos()"] --> B{"¿Hay resultado<br/>guardado para esta clave?"}
-    B -->|"Sí (cache hit)"| C["Devuelve el resultado guardado<br/>NO ejecuta el método"]
-    B -->|"No (cache miss)"| D["Ejecuta el método de verdad"]
-    D --> E["Guarda el resultado"]
-    E --> F["Lo devuelve"]
-```
+![Decisión de Spring entre devolver el resultado guardado o ejecutar el método](img/eventos-warmup-cache/02-spring-cacheable.png)
+
+*Figura 2. Decisión de Spring entre devolver el resultado guardado o ejecutar el método. Elaboración propia.*
 
 !!! tip "'librosBaratos' no es la clave — es el nombre de la caché"
-    `"librosBaratos"` es el nombre de la caché completa —piensa en ella como el propio `Map`—, no una clave dentro de él. La clave de cada entrada se construye, por defecto, a partir de los argumentos con los que se llamó al método: dos llamadas con los mismos parámetros comparten la misma clave. Como `getLibrosBaratos()` no recibe ningún parámetro, Spring usa siempre la misma clave fija (la que representa "sin argumentos"), así que dentro de `"librosBaratos"` solo cabe una entrada guardada, sea quien sea quien la pida. Es justo lo que vas a ver dentro de Redis: la clave completa combina las dos partes, `nombreDeLaCaché::clave`.
+    `"librosBaratos"` es el nombre de la caché completa —piensa en ella como el propio `Map`—, no una clave dentro de él. La clave de cada entrada se construye, por defecto, a partir de los argumentos con los que se llamó al método: dos llamadas con los mismos parámetros comparten la misma clave. Como `getLibrosBaratos()` no recibe ningún parámetro, Spring usa siempre la misma clave fija (la que representa "sin argumentos"), así que todas las llamadas a este método comparten una entrada, sea quien sea quien lo pida. Esto no limita la capacidad de Redis: es consecuencia de usar siempre la misma clave. Es justo lo que vas a ver dentro de Redis: la clave completa combina las dos partes, `nombreDeLaCaché::clave`.
 
 !!! example "Contraste: un método con parámetro tiene varias claves"
     Imagina un método distinto, `getLibrosPorAutor(String autor)` (no lo vas a construir, es solo para ver el contraste). Aquí cada autor genera su propia clave, dentro de la misma caché `"librosPorAutor"`:
@@ -61,7 +56,10 @@ flowchart TD
     | `getLibrosPorAutor("Rothfuss")` | `Rothfuss` |
     | `getLibrosPorAutor("García Márquez")` | `García Márquez` |
 
-    Las dos llamadas guardan resultados **distintos**, uno por cada autor — a diferencia de `getLibrosBaratos()`, que al no recibir parámetros solo tiene sitio para una única entrada, sea quien sea quien lo pida.
+    Las dos llamadas guardan resultados **distintos**, uno por cada autor — a diferencia de `getLibrosBaratos()`, que al no recibir parámetros reutiliza una misma entrada para todas sus llamadas.
+
+!!! warning "La llamada debe pasar por Spring"
+    En la configuración habitual, Spring aplica la caché mediante un **proxy**, un intermediario que envuelve el bean. Una llamada desde otro bean pasa por él; una llamada del servicio a su propio método (`this.getLibrosBaratos()`) no lo hace y no activa `@Cacheable`. Por eso el futuro listener llamará al servicio inyectado, en lugar de recalentar mediante una llamada interna del propio servicio.
 
 Ahora la otra mitad, invalidar. `@CacheEvict` hace justo lo contrario a `@Cacheable`: en vez de comprobar si hay algo guardado, lo borra.
 
@@ -83,14 +81,16 @@ Falta decidir una última cosa antes de anotar nada: **dónde** se guarda físic
 
 | | Caché en memoria de la app | Caché en Redis |
 |---|---|---|
-| ¿Sobrevive a un reinicio de la aplicación? | No — se pierde entera | Sí — vive en su propio contenedor |
+| ¿Sobrevive a un reinicio de la aplicación? | No — se pierde entera | Sí, si Redis sigue funcionando y conserva la entrada |
 | ¿Se comparte entre varias instancias de la misma app? | No — cada instancia tiene la suya | Sí — todas leen del mismo Redis |
 | ¿Dónde vive físicamente el dato? | En un mapa dentro de la JVM de tu app | En el contenedor Redis, aparte |
 
 Con `spring-boot-starter-cache` y `spring-boot-starter-data-redis` presentes en el `pom.xml` (las vas a añadir en la actividad de hoy), Spring Boot autoconfigura Redis como el almacén real detrás de `@Cacheable`. Es decir: en cuanto anotes tu método con `@Cacheable("librosBaratos")`, ese resultado se va a guardar **físicamente en un contenedor Redis**, no en un mapa en memoria de tu propia aplicación Java.
 
+Redis sigue siendo una **caché**, no la fuente de verdad: los libros se conservan en PostgreSQL. Reiniciar la aplicación no borra por sí mismo Redis, pero conservar sus datos ante un reinicio o recreación del propio Redis depende de su persistencia. Para esta práctica, perder la caché solo obliga a recalcularla.
+
 !!! warning "Por defecto, Spring exige que lo que guardes en Redis sea `Serializable`"
-    Para enviar un objeto por la red hasta Redis, Spring primero tiene que convertirlo a una secuencia de bytes — eso es serializar. Por defecto, `RedisCacheManager` usa la serialización estándar de Java, que exige que la clase implemente `Serializable`. Un `record` como el que devuelve `getLibrosBaratos()` no la implementa por defecto, así que intentar guardarlo en caché tal cual falla con un error de serialización. La solución más simple y fiable es que el propio DTO implemente `Serializable` — un `record` puede hacerlo sin cambiar nada más de su definición.
+    Para enviar un objeto por la red hasta Redis, Spring primero tiene que convertirlo a una secuencia de bytes — eso es serializar. Por defecto, `RedisCacheManager` usa la serialización estándar de Java, que exige que la clase implemente `Serializable`. Un `record` como el que devuelve `getLibrosBaratos()` no la implementa por defecto, así que intentar guardarlo en caché tal cual falla con un error de serialización. La solución más simple y fiable es que el propio DTO implemente `Serializable` — un `record` puede hacerlo sin cambiar sus componentes. También deben ser serializables los objetos que contiene: por ejemplo, un DTO anidado de editorial si forma parte de la respuesta. Esta exigencia corresponde al serializador JDK por defecto, no a Redis en sí.
 
 ---
 
@@ -100,13 +100,13 @@ Con `@Cacheable`/`@CacheEvict` montados, invalidar y recalentar ya tienen dónde
 
 | | Invalidar (`@CacheEvict`) | Recalentar (volver a llamar al método) |
 |---|---|---|
-| ¿Dónde ocurre? | Dentro de `create()`/`update()`/`delete()`, en el hilo de la petición | No ocurre todavía — sería justo ahí mismo, a continuación, si lo llamaras |
+| ¿Dónde ocurre? | Al interceptar `create()`/`update()`/`delete()`, en el hilo de la petición | No ocurre todavía — sería justo ahí mismo, a continuación, si lo llamaras |
 | ¿Cuánto cuesta? | Poco — borrar una entrada de Redis | Mucho — la misma consulta lenta de siempre |
 | ¿Quién paga ese coste, si lo haces ahí mismo? | — | El cliente que solo quería crear un libro |
 
 Ese último recuadro es el problema — exactamente el mismo que ya has visto con el registro de actividad, en el primer apartado de este tema: un trabajo caro y secundario, colgado del hilo de una petición que no debería tener que esperarlo.
 
-!!! tip "La misma solución de entonces"
+!!! tip "Separar el aviso de la reacción"
     Separar "esto acaba de pasar" de "quién se encarga de reaccionar". Que `create()`/`update()`/`delete()` se limiten a **anunciar** que la caché se ha invalidado, sin saber ni que le importe quién, cómo o cuándo se encarga de recalentarla. Eso es exactamente lo que te da un **evento**.
 
 ---
@@ -129,29 +129,38 @@ Para el aviso de "la caché se ha invalidado" no hace falta nada tan pesado como
 !!! danger "No lo confundas con RabbitMQ"
     Es fácil mezclar ambos, así que distínguelos desde ya: **RabbitMQ** es mensajería entre procesos/módulos, a través de un broker externo (el `LibroEvent` que has visto en el apartado anterior). **`ApplicationEventPublisher`** son eventos **dentro de la misma JVM**, entre beans de la misma aplicación, sin ningún broker — mucho más ligero, pero solo sirve dentro del propio proceso.
 
+![Eventos internos en una JVM frente a mensajería mediante un broker externo](img/eventos-warmup-cache/03-eventos-spring-rabbitmq.png)
+
+*Figura 3. Eventos internos en una JVM frente a mensajería mediante un broker externo. Elaboración propia.*
+
+!!! important "Un evento interno no crea otro hilo por sí solo"
+    Por defecto, un listener `@EventListener` se ejecuta en el **mismo hilo que publica** el evento. El evento separa al emisor de quien reacciona, pero no convierte automáticamente la reacción en trabajo en segundo plano. En la siguiente sesión configuraremos `@Async` para dar ese paso.
+
+
 ---
 
 ## 🎯 El diseño del warm-up (pieza 1 de 2)
 
 Con la caché, Redis y el mecanismo de eventos ya explicados, toca montarlos juntos. En este apartado construyes el evento y su publicación; en el próximo, el listener que reacciona. El plan completo, siguiendo con el mismo ejemplo de los libros más baratos:
 
-```mermaid
-flowchart LR
-    A["LibroService<br/>@CacheEvict tras escritura"] -->|"publica"| B["LibrosBaratosInvalidadoEvent"]
-    B -.->|"próximo apartado"| C["Listener @Async<br/>recalienta la caché"]
-```
+![Construcción del warm-up: publicación del evento y posterior reacción tras el commit](img/eventos-warmup-cache/04-warmup-dos-etapas.png)
+
+*Figura 4. Construcción del warm-up: publicación del evento y posterior reacción tras el commit. Elaboración propia.*
 
 Cuando `LibroService` invalida la caché `"librosBaratos"` (en `create`/`update`/`delete`, cada uno anotado `@CacheEvict`), va a publicar además un evento interno `LibrosBaratosInvalidadoEvent`. Ahora mismo, sin listener todavía, publicar ese evento **no hace nada visible** — el sistema queda "emitiendo" a la espera de la pieza 2.
 
-### La clase de evento: un record inmutable
+### 1. La clase de evento: un record inmutable
 
 ```java
 public record LibrosBaratosInvalidadoEvent(Instant momento) {}
 ```
 
-Un `record` (ya lo conoces de Acceso a Datos) encaja perfectamente aquí: es **inmutable** por diseño, y eso importa especialmente cuando el objeto va a viajar entre hilos distintos. Un objeto inmutable no puede cambiar después de crearse — así que no hay riesgo de que un hilo lo modifique mientras otro lo está leyendo, sin necesitar ningún `synchronized` ni ningún lock: la inmutabilidad es, en sí misma, una forma segura de compartir información entre hilos.
+Un `record` encaja aquí porque transporta un dato sin necesidad de setters. En este evento, el componente es un `Instant`, que también es inmutable: el contenido no puede cambiar mientras otro hilo lo lee.
 
-### La publicación
+!!! note "Un record no hace inmutables todos sus componentes"
+    Sus referencias son finales, pero si contiene una lista mutable, esa lista todavía puede modificarse. Este evento concreto sí es inmutable porque solo contiene un `Instant`.
+
+### 2. La publicación
 
 ```java
 @Service
@@ -163,7 +172,8 @@ public class LibroService {
     @CacheEvict(value = "librosBaratos", allEntries = true, beforeInvocation = true)
     @Transactional
     public LibroResponseDTO create(LibroCreateDTO dto) {
-        // ... lógica de creación ya existente ...
+        // ... construir el libro y asignar sus datos ...
+        Libro saved = libroRepository.save(libro);
         eventPublisher.publishEvent(new LibrosBaratosInvalidadoEvent(Instant.now()));
         return mapToDTO(saved);
     }
@@ -177,20 +187,28 @@ La misma línea de publicación va también en `update()` y en `delete()`, junto
 !!! warning "`beforeInvocation = true` no es un detalle menor"
     Por defecto, `@CacheEvict` elimina la entrada después de que el método termine correctamente. Aquí usamos `beforeInvocation = true` para hacerlo **antes de entrar en `create()`/`update()`/`delete()`**, garantizando así que, cuando esos métodos publiquen el evento de invalidación, la entrada anterior ya se haya eliminado. La contrapartida es que, si la escritura termina fallando, la caché ya habrá sido vaciada y tendrá que calcularse de nuevo más adelante. Es una decisión sencilla y adecuada para este ejemplo, no una solución general a todos los posibles problemas de concurrencia.
 
-!!! tip "Esta pieza es nueva, no la tienes todavía"
-    Es una mejora que tú vas a construir desde cero, sobre tu propio proyecto: no confundas este evento interno de Spring con el `LibroEvent` que ya conoces del apartado anterior, que es de RabbitMQ, entre módulos — son dos mecanismos distintos.
+!!! important "Publicar no equivale a confirmar"
+    El evento se publica **dentro del método transaccional**, antes del commit. En la siguiente sesión usaremos un listener con `AFTER_COMMIT` para reaccionar solo si la escritura se confirma, y `@Async` para recalentar fuera del hilo HTTP. Si la transacción se revierte, ese listener no realizará el warm-up.
+
+!!! note "Alcance de esta invalidación"
+    Borrar antes de la escritura no coordina las peticiones concurrentes: otra consulta podría rellenar la caché con los datos anteriores mientras la transacción sigue abierta. El ejemplo permite estudiar eventos y asincronía, pero no garantiza coherencia estricta ante escrituras y consultas simultáneas.
 
 ---
 
-## 🗺️ El mapa completo
+## 🗺️ Qué queda construido en esta sesión
 
-| Pieza | ¿Dónde se construye? | ¿Ya tiene efecto visible? |
+La caché ya permite reutilizar resultados, y las escrituras publican un aviso interno. El recálculo automático llegará al incorporar el listener.
+
+| Pieza | Cuándo se construye | Efecto observable |
 |---|---|---|
-| Caché con Redis (`@Cacheable`/`@CacheEvict`) | Este apartado | Sí — la segunda petición ya sale gratis |
-| Evento + publicación (`LibrosBaratosInvalidadoEvent`) | Este apartado | No — nadie lo escucha todavía |
-| Listener `@Async` que recalienta | Próximo apartado | — |
+| Caché con Redis (`@Cacheable`/`@CacheEvict`) | Esta sesión | Las consultas repetidas reutilizan el resultado hasta invalidarlo |
+| Evento + publicación (`LibrosBaratosInvalidadoEvent`) | Esta sesión | Puede comprobarse con el listener temporal de la actividad |
+| Listener que recalienta después del commit y en otro hilo | Siguiente sesión | Prepara la caché para consultas posteriores |
 
-Con las dos primeras piezas montadas, ya tienes caché de verdad: la segunda petición a un mismo listado es instantánea. Pero sigue quedando pendiente la fila que peor sale en la tabla de "Qué es una caché", más arriba: el "primer usuario tras una escritura" todavía paga el coste completo, porque la caché acaba de invalidarse y nadie la ha vuelto a llenar. Ese alivio final —que ni siquiera ese primer usuario tenga que esperar, porque el listener ya ha recalentado la caché en segundo plano antes de que él la pida— llega con la pieza que construyes en el próximo apartado, y lo vas a medir tú mismo, con números reales, en la Actividad 3.3.
+En la actividad se trabaja con el listado de novedades de GameVault; aquí hemos usado los libros más baratos de Librería. Cambian los nombres, pero se aplica el mismo mecanismo.
+
+!!! tip "El warm-up necesita tiempo para terminar"
+    Si una consulta llega antes de que termine el recálculo, todavía puede encontrar la caché vacía y tener que calcular el listado. El objetivo es adelantar el trabajo, no garantizar que toda consulta posterior a una escritura encuentre ya el resultado.
 
 ---
 
@@ -198,13 +216,12 @@ Con las dos primeras piezas montadas, ya tienes caché de verdad: la segunda pet
 
 ??? tip "Abrir resumen"
 
-    - Una **caché** guarda el resultado de una operación cara para no repetir el trabajo. **Invalidar** borra un resultado que ya no es válido; **recalentar** la vuelve a calcular por adelantado, antes de que alguien la pida.
-    - `@Cacheable` hace que Spring intercepte la llamada: si ya hay un resultado guardado para esa clave, lo devuelve sin ejecutar el método; si no, lo ejecuta y guarda el resultado. `@CacheEvict(allEntries = true)` borra todo lo guardado; con `beforeInvocation = true`, ese borrado ocurre antes de ejecutar el método anotado.    
-    - `@EnableCaching` activa ese mecanismo para toda la aplicación — y, precisamente por eso, puede romper tests de una sola capa (`@WebMvcTest`) que carguen la clase principal sin traer la autoconfiguración que da soporte real a la caché.
-    - **Redis** es una base de datos en memoria clave-valor, usada aquí como caché compartida real detrás de `@Cacheable` — el resultado se guarda físicamente en el contenedor Redis, no en memoria de la aplicación, y sobrevive a un reinicio.
-    - Por defecto, Spring guarda en Redis con serialización JDK, que exige `Serializable` — un `record` no lo es por defecto. Se resuelve añadiendo `implements Serializable` al DTO.
-    - Invalidar (barato) y recalentar (caro) hay que separarlos, para que el coste de recalentar no se lo lleve por delante quien hizo la escritura — el mismo problema que ya has resuelto con el registro de actividad del primer apartado.
-    - Un **evento** es "algo ha pasado", empaquetado como objeto; publicador y suscriptor no se conocen entre sí (desacoplamiento).
-    - `ApplicationEventPublisher` implementa eventos **dentro** de la JVM, entre beans — distinto de RabbitMQ (broker externo, entre procesos).
-    - Un evento como `record` es inmutable, lo que lo hace seguro de compartir entre hilos sin locks.
-    - En este apartado: evento + publicación (sin efecto visible todavía). En el próximo: el listener `@Async` que cierra el ciclo.
+    - **Guardar, invalidar y recalentar** son operaciones distintas: reutilizar un resultado, eliminarlo y volver a calcularlo por adelantado.
+    - `@EnableCaching` activa el mecanismo; `@Cacheable` consulta la caché antes de ejecutar el método y `@CacheEvict` elimina entradas. La llamada debe pasar por el proxy de Spring.
+    - **Redis** almacena la caché fuera de la JVM. PostgreSQL sigue siendo la fuente de verdad y la caché puede reconstruirse si se pierde.
+    - `ApplicationEventPublisher` comunica beans dentro de la aplicación. Por defecto, `@EventListener` trabaja en el hilo que publica; un evento no implica asincronía.
+    - En esta sesión publicamos el aviso. En la siguiente, el listener esperará al commit y recalculará en otro hilo para preparar futuras consultas.
+
+## Para ampliar
+
+La documentación oficial de Spring describe la [caché mediante anotaciones](https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html), los [eventos de aplicación](https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events) y los [eventos ligados a transacciones](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html).

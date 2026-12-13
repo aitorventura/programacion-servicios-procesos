@@ -17,28 +17,25 @@ Este apartado es distinto a todos los anteriores: no vas a escribir código de p
 
 Un **proceso** es un programa en ejecución con su propia memoria, aislada de la de otros procesos — cuando arrancas tu aplicación Spring Boot, la JVM entera es un proceso (puedes comprobarlo en el administrador de tareas de tu sistema: verás un proceso `java`).
 
-Un **hilo** (*thread*) es una línea de ejecución **dentro** de ese proceso — un proceso puede tener varios hilos, y todos ellos comparten la misma memoria del proceso al que pertenecen. Piensa en el proceso como un taller cerrado, con sus propias herramientas y materiales que nadie de fuera puede tocar; los hilos son los operarios que trabajan dentro de ese taller. Puede haber uno o varios, y todos usan las mismas herramientas — muy cómodo para colaborar, pero, como vas a ver enseguida, también peligroso si dos operarios cogen la misma herramienta a la vez.
+Un **hilo** (*thread*) es una línea de ejecución **dentro** de ese proceso. Los hilos de una misma JVM pueden acceder a los mismos objetos, aunque cada uno conserva su propia pila de ejecución. Compartir datos permite colaborar, pero exige coordinar los cambios cuando varios hilos modifican el mismo objeto.
 
-```mermaid
-flowchart TB
-    subgraph P["🖥️ Proceso (la JVM)"]
-        M["Memoria compartida"]
-        H1["Hilo 1"] --- M
-        H2["Hilo 2"] --- M
-        H3["Hilo 3"] --- M
-    end
-```
+![Dos procesos JVM con sus propios hilos y objetos compartidos dentro de cada proceso.](img/hilos-en-una-app-real/01-proceso-e-hilos.png)
+
+*Figura 1. Cada JVM tiene su propia memoria y sus hilos comparten los objetos del proceso. Elaboración propia.*
+
 
 ---
 
 ## 🏃 Concurrencia vs. paralelismo
 
-Retoma el taller de antes: un **único operario** puede llevar varias tareas a la vez turnándose entre ellas — aprieta un tornillo aquí, va a vigilar el horno, vuelve a la pieza anterior — sin terminar ninguna del todo antes de pasar a la siguiente, pero dando la sensación de que todas avanzan a un tiempo. Eso es exactamente lo que hace un procesador con un solo núcleo: reparte su atención entre varios hilos en fracciones de segundo tan pequeñas que parece que van a la vez, aunque en realidad solo hay uno trabajando en cada instante concreto. Si en cambio el taller tiene **varios operarios**, cada uno con su propia tarea, ahí sí hay trabajo sucediendo de verdad al mismo tiempo — y eso necesita varios núcleos de procesador, uno por cada hilo que avanza en paralelo. Esa es la diferencia entre los dos términos:
+La **concurrencia** permite que varias tareas avancen durante un mismo periodo. Con un solo núcleo, los hilos pueden avanzar por turnos. El **paralelismo** aparece cuando varias tareas ejecutan instrucciones al mismo tiempo, por ejemplo, en núcleos distintos. Es una forma de concurrencia.
 
-- **Concurrencia**: varios hilos se turnan para avanzar, aunque haya un solo núcleo de procesador disponible — el planificador del sistema operativo reparte pequeñas porciones de tiempo entre ellos, tan rápido que parece simultáneo.
-- **Paralelismo**: varios hilos ejecutan de verdad **al mismo tiempo**, en núcleos de procesador distintos.
+![Dos tareas se intercalan en un núcleo o se ejecutan simultáneamente en dos núcleos.](img/hilos-en-una-app-real/02-concurrencia-y-paralelismo.png)
 
-En ambos casos, **el planificador del sistema operativo decide** cuándo se ejecuta cada hilo — tu programa no controla ese detalle.
+*Figura 2. Ejecución intercalada en un núcleo y simultánea en dos núcleos. Representación esquemática. Elaboración propia.*
+
+El **planificador del sistema operativo decide** cuándo se ejecutan los hilos de plataforma que usamos en estos ejemplos. El reparto de turnos puede variar entre ejecuciones.
+
 
 ---
 
@@ -76,13 +73,14 @@ Ejecuta este código dos veces seguidas: la salida por consola probablemente no 
 
 </div>
 
-En la primera, Hilo-A e Hilo-B avanzan a un ritmo muy parecido, así que sus líneas se entrelazan casi una a una; en la segunda, Hilo-A ha ido más rápido y ha completado casi todo su trabajo antes de que las líneas de Hilo-B empiecen a aparecer. Ninguna de las dos es "la correcta" — las dos son resultados válidos del mismo programa ejecutando dos hilos concurrentes, y por eso no puedes dar por hecho en qué orden van a imprimir sus líneas dos hilos que se ejecutan a la vez.
+Las capturas muestran dos órdenes de salida válidos del mismo programa. El orden puede cambiar, y las líneas impresas por sí solas no permiten demostrar si los hilos estaban ejecutándose en paralelo.
+
 
 ---
 
 ## ⚠️ El problema central: compartir memoria
 
-Como los hilos de un mismo proceso comparten memoria, dos hilos pueden intentar modificar el mismo dato **a la vez** — y ahí aparece la **condición de carrera**: el resultado final del programa pasa a depender de en qué orden exacto llegan los hilos a leer y escribir ese dato compartido, un orden que, como ya has visto, es impredecible. Se llama "carrera" porque es literalmente eso — varios hilos compitiendo por el mismo dato — y el resultado cambia según quién "gane" esa carrera en cada ejecución concreta, sin que tú puedas controlarlo ni predecirlo de antemano.
+Cuando dos hilos modifican el mismo dato sin coordinación, puede aparecer una **condición de carrera**. El resultado depende del orden en que se intercalen sus lecturas y escrituras. Ese orden puede cambiar entre ejecuciones.
 
 El ejemplo clásico: dos hilos incrementando un contador compartido 10.000 veces cada uno. Cópialo y ejecútalo tú mismo:
 
@@ -127,22 +125,13 @@ Dos ejecuciones reales de este mismo código, en la misma máquina, una detrás 
 
 </div>
 
-Ni siquiera coinciden entre sí, y en estas dos ejecuciones ninguna llega a 20.000 — la prueba de que el problema no es solo teórico. Si lanzas dos hilos que llaman a `incrementar()` 10.000 veces cada uno, esperarías obtener 20.000, pero ese resultado **no está garantizado**: normalmente será menor y puede variar entre ejecuciones, aunque alguna podría llegar a dar exactamente 20.000 por casualidad **sin que eso signifique que la condición de carrera haya desaparecido**. ¿Por qué? `valor++` no es una sola operación atómica: son **tres** pasos (leer el valor actual, sumarle uno, escribir el resultado), y esos tres pasos de un hilo se pueden intercalar con los de otro.
+Las dos ejecuciones dan resultados distintos y menores que 20.000. Alguna ejecución podría alcanzar 20.000 por casualidad, pero la condición de carrera seguiría presente. `valor++` implica leer el valor, sumarle uno y escribirlo. Si dos hilos leen el mismo valor antes de escribir, se pierde un incremento.
 
-Así se pierde un incremento en la práctica — imagina que los dos hilos llegan casi a la vez, cuando `valor` todavía vale 0:
+![Dos hilos pierden un incremento del contador. Con synchronized, adquieren el mismo lock por turnos y el valor final es dos.](img/hilos-en-una-app-real/03-incremento-y-synchronized.png)
 
-| Paso | Hilo A | Hilo B | `valor` |
-|---|---|---|---|
-| 1 | lee `valor` → `0` | | 0 |
-| 2 | | lee `valor` → `0` | 0 |
-| 3 | calcula `0 + 1` | | 0 |
-| 4 | | calcula `0 + 1` | 0 |
-| 5 | escribe `valor = 1` | | 1 |
-| 6 | | escribe `valor = 1` | 1 |
+*Figura 3. Pérdida de un incremento por acceso concurrente y protección del contador con synchronized. Elaboración propia.*
 
-Dos llamadas a `incrementar()` deberían haber dejado `valor` en `2`, pero como ambos hilos han leído el mismo valor antes de que ninguno escribiera, el resultado final es `1` — se ha perdido un incremento entero. Multiplica este mismo entrelazado por miles de llamadas y entenderás por qué el resultado puede variar entre ejecuciones y no podemos garantizar que sea exactamente 20.000.
-
-La solución básica es `synchronized`: marca una **sección crítica** (un bloque de código) que solo un hilo puede ejecutar a la vez — cualquier otro hilo que quiera entrar debe esperar a que el primero salga. Ese "esperar" tiene nombre propio: el hilo que llega tarde queda bloqueado por un **lock**, el candado que el primer hilo mantiene ocupado mientras está dentro de la sección crítica. Es como el baño de una cafetería con una única llave colgada en el mostrador: mientras un cliente la tiene y está dentro, cualquier otro que quiera entrar se queda esperando fuera, por mucha prisa que tenga — nadie entra hasta que la llave vuelve a estar libre.
+La solución básica es `synchronized`. Protege una **sección crítica** mediante el lock del objeto `Contador`. Ambos hilos utilizan el mismo contador y deben adquirir ese mismo lock para entrar en `incrementar()`. El orden A–B de la figura es un ejemplo. Cualquiera de los dos puede entrar primero.
 
 ```java
 public synchronized void incrementar() { valor++; }
@@ -152,7 +141,7 @@ Cambia el `incrementar()` de tu `Contador` por esta versión y vuelve a ejecutar
 
 ![Con incrementar() sincronizado, el valor final es 20000, consistente en cada ejecución](img/contador-demo-synchronized.png)
 
-`20000`, exacto, cada vez que lo ejecutes — el `synchronized` no ha hecho que los hilos vayan más rápido (de hecho van más lentos, porque se turnan en vez de solaparse), pero sí ha hecho que el resultado sea siempre correcto.
+El resultado es `20000` porque cada incremento queda protegido y el hilo principal espera a que ambos terminen con `join()`. La sincronización añade coordinación y puede introducir esperas.
 
 !!! danger "El peligro opuesto: deadlock"
     Si te pasas de precavido bloqueando en exceso, puedes acabar con un **deadlock**: dos hilos esperando cada uno un recurso que tiene bloqueado el otro, sin que ninguno pueda avanzar nunca. `synchronized` resuelve la condición de carrera, pero mal usado crea un problema distinto.
@@ -161,38 +150,18 @@ Cambia el `incrementar()` de tu `Contador` por esta versión y vuelve a ejecutar
 
 ## 🔄 El ciclo de vida de un hilo
 
-Un hilo no está siempre "ejecutando" sin más — pasa por varios estados bien definidos entre que lo creas y que termina, y Java te deja consultar en cuál está en cada momento (`Thread.getState()`). Este es el mapa completo:
+Un hilo pasa por varios estados desde que se crea hasta que termina. Java permite consultar una instantánea con `Thread.getState()`.
 
-```mermaid
-stateDiagram-v2
-    [*] --> NEW
-    NEW --> RUNNABLE: start()
+![NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING y TERMINATED, con sus transiciones principales.](img/hilos-en-una-app-real/04-estados-del-hilo.png)
 
-    RUNNABLE --> BLOCKED
-    BLOCKED --> RUNNABLE
+*Figura 4. Estados de un hilo en Java y sus transiciones principales. Elaboración propia.*
 
-    RUNNABLE --> WAITING: espera sin límite
-    WAITING --> RUNNABLE: termina la espera
+`RUNNABLE` incluye tanto estar ejecutando como estar listo para recibir CPU. `BLOCKED` significa que el hilo espera adquirir el monitor de una sección `synchronized`. Las operaciones de espera llevan a `WAITING` o `TIMED_WAITING`.
 
-    RUNNABLE --> TIMED_WAITING: espera con límite
-    TIMED_WAITING --> RUNNABLE: termina la espera
+!!! note "El retorno desde wait()"
+    El mapa simplifica el retorno desde `wait()`. Antes de continuar, el hilo debe recuperar el monitor y puede pasar por `BLOCKED`. `sleep()` conserva los locks que el hilo ya tiene.
 
-    RUNNABLE --> TERMINATED: termina run()
-    TERMINATED --> [*]
-```
-
-La tabla resume qué hace que un hilo entre en cada estado y qué significa realmente estar ahí. La distinción importante es que `BLOCKED` aparece al intentar adquirir un *lock* que otro hilo mantiene ocupado, mientras que `WAITING` y `TIMED_WAITING` aparecen cuando el hilo entra explícitamente en alguna operación de espera.
-
-| Estado | ¿Cómo se llega? | ¿Qué significa? |
-|---|---|---|
-| `NEW` | Acabas de crearlo con `new Thread(...)` | Existe el objeto, pero todavía no has llamado a `start()` |
-| `RUNNABLE` | Llamas a `start()` — no a `run()` | Está ejecutando el código de tu `run()`, o listo para hacerlo en cuanto el planificador le dé turno |
-| `BLOCKED` | Intenta entrar en una sección `synchronized` que otro hilo ya ocupa | Espera a poder obtener el *lock* y entrar en esa sección |
-| `WAITING` | Llama a `join()` o `wait()` sin indicar un tiempo máximo | Espera sin límite de tiempo hasta que se produzca la condición que le permite continuar |
-| `TIMED_WAITING` | Llama a `sleep()`, `join(timeout)` o `wait(timeout)` | Espera durante un tiempo máximo determinado |
-| `TERMINATED` | Su `run()` acaba | Fin — ya no vuelve a ejecutarse nunca |
-
-Ojo con no confundir `start()` y `run()` aquí tampoco: es `start()` quien mueve el hilo de `NEW` a `RUNNABLE`, no `run()`. `run()` es solo el método con el código que ese hilo va a ejecutar mientras está en `RUNNABLE` — si llamas a `tarea.run()` directamente (como avisaba el primer recuadro de este apartado), no creas ningún hilo nuevo, así que no hay ningún estado que cambiar: ese código se ejecuta como una llamada normal dentro del hilo que ya tenías.
+Un hilo terminado permanece en `TERMINATED`. Para iniciar el trabajo en un hilo nuevo se llama a `start()`. Una llamada directa a `run()` ejecuta el código en el hilo que la realiza.
 
 Nada de esto se queda en la teoría: puedes preguntarle a un hilo en qué estado está en cualquier momento con `getState()`. Retomando el `Contador` de antes —ahora con `incrementar()` ya `synchronized`, y con una pausa añadida solo para facilitar la observación—, el siguiente ejemplo está preparado para que puedas capturar **cinco de los seis estados**: `NEW`, `RUNNABLE`, `BLOCKED`, `TIMED_WAITING` y `TERMINATED`. `WAITING` no aparece en este ejemplo porque la pausa se realiza con `sleep()`, que coloca al hilo en `TIMED_WAITING`. Como `getState()` muestra una instantánea, el resultado exacto puede variar ligeramente según el planificador del sistema operativo.
 
@@ -252,7 +221,8 @@ Ejecútalo tú mismo. Esta es una posible salida en la que se han conseguido cap
 
 ![Salida de EstadosDemo: NEW, RUNNABLE, BLOCKED, TIMED_WAITING, TERMINATED, y Valor final: 2](img/estados-demo-salida.png)
 
-En esta ejecución hemos conseguido observar `Hilo-1` en esos cinco estados: nace en `NEW`, se vuelve `RUNNABLE` en cuanto llamas a `start()`, queda `BLOCKED` mientras `Hilo-2` mantiene ocupado el *lock*, aparece en `TIMED_WAITING` mientras ejecuta su propio `sleep()` y finalmente queda `TERMINATED` cuando acaba su `run()`.
+La captura muestra una ejecución en la que se observaron los cinco estados buscados. Las pausas facilitan la observación, pero el momento exacto de cada cambio depende del planificador.
+
 
 ---
 
@@ -281,7 +251,7 @@ flowchart TB
     end
 ```
 
-En "Un Thread nuevo por tarea", cada tarea contrata y despide a su propio operario, por pequeña que sea la tarea. En "ExecutorService: plantilla fija", una plantilla fija de dos operarios se reparte todas las tareas que vayan llegando a la cola, sin contratar ni despedir a nadie de más.
+El pool reutiliza sus hilos para atender las siguientes tareas de la cola.
 
 El `ExecutorService` ya resuelve el despilfarro de crear un hilo por tarea, pero sigue siendo trabajo tuyo: crear el *pool*, elegir su tamaño, y enviarle cada tarea explícitamente. Spring da un paso más y se encarga hasta de eso: por encima de `ExecutorService` están las abstracciones que vas a usar en los próximos apartados de este tema — tú ni siquiera gestionas la plantilla, solo escribes una nota en tu propio código (una anotación) y el framework se encarga de todo lo demás, sin que tengas que gestionar el `Thread`/`Runnable`/`ExecutorService` explícitamente. Los tres niveles, resumidos:
 
@@ -297,11 +267,11 @@ El `ExecutorService` ya resuelve el despilfarro de crear un hilo por tarea, pero
 
 Siguiendo con la API de la librería que conoces de los temas anteriores, hay al menos un sitio donde ya hay varios hilos trabajando sin que tú lo hayas pedido — y vas a construir tú mismo un segundo sitio en la próxima actividad, siguiendo exactamente el mismo patrón.
 
-### El pool de Tomcat
+### 1. El pool de Tomcat
 
 Ya lo comprobaste experimentalmente en el Tema 1: dos peticiones simultáneas al endpoint lento (con su `Thread.sleep(2000)` simulado) no tardaban el doble, sino aproximadamente lo mismo que una sola. Ahora tienes el nombre técnico: Tomcat mantiene un **pool de hilos**, y cada petición HTTP se atiende en un hilo distinto de ese pool — este es el sitio donde ya lo tienes, sin haberlo pedido.
 
-### La próxima pieza — un listener que atiende mensajes
+### 2. La próxima pieza — un listener que atiende mensajes
 
 El pool de Tomcat funciona porque hay hilos dedicados a **atender** algo que llega desde fuera: entra una petición HTTP, y un hilo libre del pool se encarga de ella. Lo que vas a construir en la Actividad 3.1 sigue exactamente el mismo patrón, pero atendiendo otra cosa: en vez de peticiones HTTP, atiende **mensajes**. Todavía no lo tienes en tu proyecto — lo vas a montar tú mismo dentro de un momento, pero antes de ver el mecanismo, vale la pena entender **qué problema resuelve** y por qué merece la pena.
 
@@ -327,20 +297,7 @@ Podrías pensar: ¿por qué no arrancar directamente un `new Thread()` para eso,
 
 Antes de verlo en acción necesitas saber qué es **RabbitMQ**, porque es la primera vez que aparece en el curso. RabbitMQ es exactamente ese **broker de mensajería**: un servidor intermediario que recibe mensajes de quien los produce y los entrega a quien los consume, sin que productor y consumidor se conozcan entre sí ni tengan que estar activos al mismo tiempo. Funciona como una oficina de correos: echas una carta en un buzón sin saber quién la va a recoger ni cuándo, y la oficina se encarga de llevarla hasta el destinatario correcto.
 
-```mermaid
-flowchart LR
-    P["📤 Productor<br/>echa la carta"] --> B["📮 RabbitMQ<br/>la oficina de correos"]
-    B --> C["📥 Consumidor<br/>la recoge, sin prisa"]
-```
-
 Por dentro, esa "oficina de correos" tiene sus propias piezas, y cada una tiene su nombre. Los mensajes esperan en una **cola** — una lista de mensajes pendientes de procesar, como la bandeja de cartas sin repartir. Antes de llegar ahí, pasan por un **exchange**: el equivalente al clasificador de la oficina, que mira la "dirección" de cada mensaje (su *routing key*) y decide a qué cola (o colas) lo manda, según reglas de enrutado que tú mismo configuras. Y del lado de quien recibe está el **listener**: un trozo de código que se queda a la espera de que ocurra algo —en este caso, que llegue un mensaje a su cola— y reacciona cuando pasa, sin controlar él cuándo va a ocurrir ni tener que estar comprobándolo activamente. En Spring, `@RabbitListener` marca un método como ese tipo de código: Spring lo invoca automáticamente en cuanto llega un mensaje a la cola indicada, en **un hilo aparte, reservado por Spring para esto** — no en el hilo de quien publicó el mensaje.
-
-```mermaid
-flowchart LR
-    P["📤 Productor<br/>publica un mensaje"] --> X["🔀 Exchange<br/>mira la dirección"]
-    X --> Q["📋 Cola<br/>mensajes pendientes"]
-    Q --> C["📥 @RabbitListener<br/>consumidor, otro hilo"]
-```
 
 #### La solución completa, con las dos mitades del flujo
 
@@ -372,7 +329,7 @@ public class RabbitMQConfig {
 }
 ```
 
-Con esta `Binding`, cualquier mensaje publicado en `CATALOGO_EXCHANGE` con una *routing key* que empiece por `"libro."` (`"libro.creado"`, `"libro.actualizado"`...) termina en `ACTIVIDAD_LIBRO_QUEUE` — es el exchange, no el publicador, quien decide el destino final, exactamente como el clasificador de la oficina de correos de antes.
+Con esta `Binding`, cualquier mensaje publicado en `CATALOGO_EXCHANGE` con una *routing key* de dos palabras que encaje en `"libro.*"` (`"libro.creado"`, `"libro.actualizado"`...) termina en `ACTIVIDAD_LIBRO_QUEUE` — es el exchange, no el publicador, quien decide el destino final, exactamente como el clasificador de la oficina de correos de antes.
 
 Lo primero que sí toca al código de negocio es el propio mensaje: un `record` sencillo con lo mínimo que el otro lado va a necesitar saber — qué ha pasado, y sobre qué libro:
 
@@ -440,16 +397,12 @@ public class ActividadLibroEventConsumer {
 }
 ```
 
-El flujo completo implica dos hilos distintos:
+![El hilo HTTP publica en un exchange de RabbitMQ. El binding dirige el mensaje a una cola y otro hilo registra la actividad en PostgreSQL.](img/hilos-en-una-app-real/05-peticion-mensaje-dos-hilos.png)
 
-```mermaid
-flowchart LR
-    A["🌐 Petición HTTP<br/>(hilo A, pool Tomcat)"] --> B["LibroService.create()"]
-    B --> C["LibroEventPublisher<br/>publica en RabbitMQ"]
-    C -.-> D["ActividadLibroEventConsumer<br/>@RabbitListener (hilo B, otro hilo)"]
-```
+*Figura 5. Publicación de un mensaje desde el hilo HTTP y registro de actividad desde el hilo del listener de RabbitMQ. Elaboración propia.*
 
-`LibroService.create()` se ejecuta en el hilo de la petición HTTP, publica el mensaje y continúa sin esperar a que se registre la actividad. El consumidor lo procesa después en uno de los hilos destinados a los listeners de RabbitMQ. Así, una tarea secundaria no retrasa la respuesta principal y el mensaje puede permanecer en la cola hasta que algún consumidor lo procese.
+`LibroService.create()` publica el mensaje desde el hilo de la petición. El listener registra la actividad en otro hilo, así que el cliente puede recibir el `201` antes de que ese registro se haya guardado. La publicación también necesita comunicarse con RabbitMQ y puede fallar. La cola permite que un mensaje enrutado espere a su consumidor.
+
 
 ---
 
@@ -458,7 +411,7 @@ flowchart LR
 ??? tip "Abrir resumen"
 
     - Un **proceso** tiene su propia memoria; un **hilo** es una línea de ejecución dentro de un proceso, compartiendo su memoria con los demás hilos de ese proceso.
-    - **Concurrencia** (turnarse) vs. **paralelismo** (a la vez, en núcleos distintos) — el planificador del SO decide, no tu programa.
+    - **Concurrencia** (tareas que avanzan durante un mismo periodo) y **paralelismo** (ejecución simultánea) — el planificador del SO decide, no tu programa.
     - `new Thread(runnable).start()` arranca un hilo real; llamar a `run()` directamente NO crea ningún hilo nuevo.
     - La **condición de carrera** ocurre cuando varios hilos modifican el mismo dato sin coordinación; `synchronized` la resuelve creando una sección crítica protegida por un **lock** — pero en exceso puede provocar **deadlock**.
     - Ciclo de vida: `NEW` → `RUNNABLE` → `BLOCKED` / `WAITING` / `TIMED_WAITING` → `TERMINATED`.

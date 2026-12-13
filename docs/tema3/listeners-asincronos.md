@@ -1,6 +1,6 @@
 <a id="listeners-asincronos"></a>
 
-# 🧩 3. Listeners asíncronos: el warm-up de caché (2/2)
+# 3. Listeners asíncronos: el warm-up de caché (2/2)
 
 ![Listeners asíncronos: el warm-up de caché (2/2)](diapositivas/listeners-asincronos.pdf){ type=application/pdf style="width:100%;min-height:80vh" }
 
@@ -9,131 +9,170 @@
 
 ---
 
-En el apartado anterior has construido el evento y su publicación — sin ningún efecto visible todavía. Hoy construyes la pieza que le da sentido a todo: el listener que reacciona, recalentando la caché en un hilo aparte. Aquí es donde entra en juego `@EnableAsync` — una capacidad que tu proyecto todavía no usa en ningún sitio, y que hoy activas tú mismo junto a la anotación `@Async`.
+En el apartado anterior has construido la caché y el evento que se publica cuando se invalida. Hoy añades la pieza que completa el warm-up: el listener que reacciona al aviso y vuelve a calcular el listado en otro hilo, después de que la escritura se confirme.
 
----
+Seguimos con los **libros más baratos** de Librería. En la actividad aplicarás el mismo mecanismo al listado de novedades de GameVault.
 
 ## 🤔 Qué pasaría si el listener no fuera asíncrono
 
-El listener que vas a construir reacciona al mismo evento que ya publicas en `create()`/`update()`/`delete()` — y, para recalentar la caché, tiene que volver a llamar a `getTopNovedades()`, la misma consulta que tarda 2 segundos. Si Spring ejecutara ese listener de la forma más simple posible, sin nada más, lo haría **en el mismo hilo** que ha publicado el evento: el hilo de la petición HTTP que acaba de crear el videojuego. El cliente, que solo quería su `201 Created`, se quedaría esperando esos 2 segundos igualmente — el mismo coste que la caché pretendía evitar, solo que trasladado de sitio, no eliminado.
+Para recalentar la caché hay que volver a llamar a `getLibrosBaratos()`. Si esa operación tarda dos segundos, alguien tiene que asumir ese trabajo. Sin `@Async`, el listener se ejecuta por defecto en el mismo hilo que publica el evento: el de la petición HTTP. El cliente que solo quería crear un libro también espera al recálculo.
 
-```mermaid
-flowchart LR
-    subgraph Sin["🚫 Listener normal, sin @Async"]
-        A1["create() publica<br/>el evento"] --> B1["Listener recalienta,<br/>en el mismo hilo"] --> C1["Responde al cliente<br/>tras 2 segundos"]
-    end
-```
+![Comparación temporal de un listener síncrono y uno asíncrono](img/listeners-asincronos/01-mismo-trabajo-distinto-hilo.png)
 
-`@Async` es justo lo que rompe esa cadena — es la pieza que hace que "el listener reacciona" y "el cliente espera" dejen de ser la misma cosa.
+*Figura 1. El mismo recálculo ejecutado en el hilo HTTP o mediante un executor. Elaboración propia.*
 
-```mermaid
-flowchart LR
-    subgraph Con["✅ Listener con @Async"]
-        A2["create() publica<br/>el evento"] --> C2["Responde al cliente<br/>al instante"]
-        A2 -.->|"otro hilo"| B2["Listener recalienta<br/>en segundo plano"]
-    end
-```
+La figura mantiene `AFTER_COMMIT` en ambos casos para comparar únicamente el efecto de `@Async`. Con la ejecución asíncrona, la petición puede continuar sin esperar a que termine el warm-up. El cálculo sigue costando tiempo y consumiendo recursos, pero deja de formar parte de la espera de esa petición.
 
----
+Los dos segundos son un **retraso artificial para la demostración**, no una duración propia de Redis ni de los eventos. La actividad lo retira al terminar las mediciones.
 
 ## ⚡ `@Async`: qué hace exactamente
 
-`@Async` sobre un método le dice a Spring: "no ejecutes este método en el hilo de quien lo llama — despáchalo a un pool de hilos aparte, y devuelve el control inmediatamente a quien llamó". Es el mismo tipo de mecanismo que ya has visto con `@Cacheable` en el apartado anterior: Spring intercepta la llamada al método anotado y hace algo distinto de lo que harías tú al llamarlo a pelo.
+`@Async` indica a Spring que envíe la ejecución del método a un **executor**, en lugar de ejecutarlo directamente en el hilo que hace la llamada. En el entorno de esta práctica, ese executor utiliza hilos de trabajo. En el siguiente apartado configurarás uno propio y controlarás su tamaño y sus nombres.
 
-| | Sin `@Async` | Con `@Async` |
+| | Sin `@Async` | Con `@Async` activo |
 |---|---|---|
-| ¿En qué hilo se ejecuta el método? | En el mismo hilo de quien lo llama | En un hilo del pool, aparte |
-| ¿Cuándo recupera el control quien llamó? | Cuando el método termina de ejecutarse | Inmediatamente, sin esperar a que termine |
+| ¿En qué hilo se ejecuta el método? | En el hilo que lo llama | En un hilo del executor |
+| ¿Espera quien llama a que termine? | Sí | No, tras enviar la tarea al executor |
+| ¿Cuándo empieza el trabajo? | Al realizar la llamada | Cuando el executor puede ejecutarlo |
 
-Por debajo, en cuanto invocas un método `@Async`, Spring no lo ejecuta ahí mismo: lo envía a un `ExecutorService` (recuerda la escala de abstracción del primer apartado de este tema), y el método original se ejecuta en uno de esos hilos del pool.
+No debes interpretar «asíncrono» como «empieza al instante»: la tarea puede tener que esperar. Aquí nos centramos en separar la petición del recálculo; los límites y la cola del executor se estudian en la próxima sesión.
 
-Ya tienes el contraste medido en la Actividad 3.2: sin `@Async`, tu listener trivial de prueba corría en el **mismo hilo** de la petición HTTP que publicó el evento. Con `@Async`, va a correr en un hilo **distinto** — lo vas a verificar de nuevo hoy, comparando los nombres de hilo en el log.
+Ya tienes el contraste de la Actividad 3.2: el listener temporal, sin `@Async`, corría en el hilo que publicaba el evento. Hoy compararás de nuevo los nombres de hilo en el log.
 
-!!! danger "La trampa clásica: llamar a un método `@Async` desde dentro de la misma clase"
-    Spring solo puede interceptar una llamada que venga **de fuera** de la clase. Si en vez de eso un método llama directamente a otro método `@Async` de esa misma clase (`this.metodoAsync(...)`), no hay ninguna llamada externa que interceptar — se ejecuta como una llamada normal de Java, en el mismo hilo, y `@Async` se ignora **en silencio**, sin ningún error ni aviso. Es uno de los fallos más comunes con `@Async` en Spring: en este warm-up no te va a pasar, porque el listener es un bean aparte al que Spring llama desde fuera, pero conviene que lo tengas en la cabeza para el futuro.
+!!! warning "Activar el soporte de asincronía"
+    Hace falta `@EnableAsync` en una clase de configuración que Spring cargue. También puede colocarse en la clase principal, como indica la actividad. Sin este soporte, escribir `@Async` no basta para cambiar de hilo.
 
----
+!!! danger "La llamada interna que elude a Spring"
+    En la configuración habitual, Spring aplica `@Async` mediante un **proxy**, un intermediario que envuelve el bean. Una llamada interna como `this.metodoAsync()` no pasa por él: se ejecuta como una llamada normal, en el mismo hilo. En este warm-up, Spring invoca el listener como un bean aparte.
 
-## ⏱️ `@TransactionalEventListener(phase = AFTER_COMMIT)`
+## ⏱️ Esperar al commit antes de consultar
 
-Aquí aparece un problema real, sutil, que un `@EventListener` a secas no resuelve: si el listener se dispara **antes** de que la transacción de `LibroService.create()` haga *commit*, el hilo del warm-up podría leer la base de datos en un estado que **todavía no incluye** el libro recién creado — y recalentaría la caché con datos viejos, justo lo contrario de lo que quieres.
+Separar el trabajo en otro hilo introduce una cuestión de orden. `LibroService.create()` publica el evento **dentro de la transacción**, antes de que termine el commit. Si un listener con `@EventListener` y `@Async` consulta desde otro hilo demasiado pronto, puede leer un catálogo que todavía no incluye la escritura pendiente.
 
-```mermaid
-sequenceDiagram
-    participant S as LibroService.create()
-    participant L as Listener
-    participant DB as Base de datos
+![Lectura prematura frente a ejecución después del commit](img/listeners-asincronos/02-evento-despues-commit.png)
 
-    S->>DB: INSERT del libro nuevo (sin commit todavía)
-    S->>L: publishEvent(...)
-    alt EventListener a secas
-        L->>DB: Recalienta, leyendo ahora mismo
-        Note over L,DB: El commit aún no ha ocurrido,<br/>el libro nuevo NO aparece
-    else TransactionalEventListener AFTER_COMMIT
-        S->>DB: commit
-        DB-->>L: Ahora sí, se dispara el listener
-        L->>DB: Recalienta, leyendo ya confirmado
-        Note over L,DB: El libro nuevo SÍ aparece
-    end
-```
+*Figura 2. Riesgo de leer antes de confirmar la escritura y coordinación mediante AFTER_COMMIT. Elaboración propia.*
 
-`@TransactionalEventListener(phase = AFTER_COMMIT)` resuelve esto: en vez de dispararse en el momento de `publishEvent(...)`, espera a que la transacción que publicó el evento haga *commit* con éxito, y solo entonces ejecuta el listener. Es la **técnica específica de sincronización** que necesitas para este caso concreto: sincronizar el arranque del hilo del listener con el momento exacto en que los datos ya son consistentes y visibles. Ya conoces `@Transactional` de Acceso a Datos — esto es la contrapartida del lado "quien reacciona a que una transacción ha terminado", no del lado "quien abre la transacción".
+`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` permite registrar la reacción al publicar el evento y activarla **solo cuando la transacción confirma con éxito**. Al combinarlo con `@Async`, Spring envía entonces el trabajo al executor.
+
+Las dos anotaciones resuelven problemas distintos:
+
+| Anotación | Función en este ejemplo |
+|---|---|
+| `@TransactionalEventListener(phase = AFTER_COMMIT)` | Esperar a que la escritura se confirme |
+| `@Async` | Ejecutar el trabajo mediante el executor, fuera del hilo HTTP |
+
+Si la transacción se revierte, este listener no realiza el warm-up. Tampoco se ejecuta, por defecto, si se publica el evento sin una transacción activa. Por eso las publicaciones de `create()`, `update()` y `delete()` siguen estando en métodos transaccionales.
+
+!!! note "El problema concreto de la lectura prematura"
+    La comparación es con **`@EventListener` combinado con `@Async`**. Un listener síncrono puede participar en la transacción del publicador; no equivale a una consulta independiente desde otro hilo. En el experimento de la actividad se mantiene `@Async` al cambiar la anotación del listener.
+
+## 🧩 El listener que completa el warm-up
+
+La implementación reúne lo anterior: activar la asincronía, esperar al commit y llamar al servicio que ya sabe obtener y cachear el listado.
+
+![Anotaciones y llamada al servicio del listener asíncrono](img/listeners-asincronos/03-piezas-listener-asincrono.png)
+
+*Figura 3. Función de cada pieza del listener asíncrono. Elaboración propia.*
+
+### 1. Activar la asincronía
+
+Una clase de configuración permite activar este soporte sin mezclarlo con la lógica del catálogo:
 
 ```java
-@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-@Async
-public void onLibrosBaratosInvalidado(LibrosBaratosInvalidadoEvent event) {
-    // se ejecuta DESPUÉS del commit, EN OTRO HILO
+@Configuration
+@EnableAsync
+public class AsyncConfig {}
+```
+
+Esta clase debe estar dentro de los paquetes que Spring escanea. Es una alternativa a añadir `@EnableAsync` en la clase principal: basta con una de las dos ubicaciones.
+
+### 2. Reaccionar y llamar al servicio
+
+El listener es otro bean y recibe `LibroService` por inyección, igual que las demás dependencias del proyecto:
+
+```java
+@Service
+@RequiredArgsConstructor
+public class LibrosBaratosWarmupListener {
+
+    private final LibroService libroService;
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    @Async
+    public void onLibrosBaratosInvalidado(LibrosBaratosInvalidadoEvent event) {
+        libroService.getLibrosBaratos();
+    }
 }
 ```
 
----
+No hace falta programar una segunda consulta ni guardar manualmente el resultado en Redis. La llamada al **servicio inyectado** pasa por el proxy de Spring y activa `@Cacheable`: si falta la entrada, ejecuta el método y guarda su resultado; si otra tarea ya la ha rellenado, reutiliza lo guardado.
 
-## 🔄 Estados de un hilo, ahora observables de verdad
+La transacción original ya ha terminado y no se traslada al hilo del listener. El método de lectura del servicio conserva su propio `@Transactional(readOnly = true)` para realizar la consulta cuando sea necesaria.
 
-Retoma el ciclo de estados del primer apartado de este tema (`NEW` → `RUNNABLE` → `BLOCKED` / `WAITING` / `TIMED_WAITING` → `TERMINATED`), esta vez con un caso perfectamente observable: el retraso artificial que simula el coste de recalcular los libros más baratos.
+!!! note "Qué ocurre si falla el recálculo"
+    Un fallo dentro de este método asíncrono, que devuelve `void`, no se transmite como respuesta de error a la petición original ni deshace su escritura ya confirmada. Por defecto, Spring registra las excepciones no capturadas de estos métodos. Durante la demostración, revisa el log además del código HTTP: recibir un `201` no demuestra que la caché se haya recalentado.
 
-| Momento | Estado del hilo del warm-up |
+## 🔄 Estados del hilo durante una tarea
+
+El retraso artificial permite conectar este caso con los estados estudiados al principio del tema. Conviene distinguir **la tarea de warm-up** del **hilo que la ejecuta**.
+
+| Momento | Estado o comportamiento esperado |
 |---|---|
-| El listener empieza a ejecutar el recálculo | `RUNNABLE` |
-| Dentro del retraso artificial (el `Thread.sleep` simulado) | `TIMED_WAITING` |
-| El retraso termina, el listener sigue calculando | `RUNNABLE` |
-| El listener termina | `TERMINATED` |
+| El hilo ejecuta el código del recálculo | `RUNNABLE` mientras ejecuta instrucciones |
+| El hilo está dentro de `Thread.sleep(...)` | `TIMED_WAITING` |
+| Termina el retraso y continúa el cálculo | Vuelve a `RUNNABLE` |
+| Finaliza el método del listener | La tarea termina; el hilo puede atender otra tarea o esperar |
 
-Fíjate en que aquí no aparece `BLOCKED` — ese estado nace de esperar un *lock* ocupado por otro hilo (como en el `Contador` del primer apartado), y este warm-up no compite por ningún *lock*. Puedes verlo tú mismo con `Thread.getState()`, igual que has hecho con `EstadosDemo` en el primer apartado, capturando el estado del hilo justo durante ese retraso.
+**Terminar el listener no implica `TERMINATED`.** Un hilo reutilizable del pool normalmente sigue vivo. Mientras espera más trabajo puede estar en `WAITING` o `TIMED_WAITING`, según el executor. Solo estará en `TERMINATED` cuando termine el propio hilo.
 
----
+El ejemplo no incluye una sección `synchronized` que provoque deliberadamente `BLOCKED`. Ese estado corresponde a esperar para adquirir un monitor ocupado; no es una etiqueta general para cualquier espera de base de datos o de red. Las bibliotecas utilizadas pueden introducir sus propias esperas y sincronización.
 
-## ⚠️ Problemas de compartición, en este caso concreto
+Para observar `TIMED_WAITING`, hay que consultar el estado del hilo desde otro hilo o usar el depurador mientras dura el `sleep`. Cuando el hilo que dormía vuelve a ejecutar una traza, ya no está durmiendo.
 
-Tres preguntas que conviene hacerse antes de dar el warm-up por terminado:
+## ⚠️ Compartir datos y coordinar recálculos
 
-- **¿Qué pasa si dos escrituras casi simultáneas publican dos eventos?** Se lanzan dos tareas de warm-up que pueden ejecutarse a la vez en hilos distintos del pool. Además del trabajo duplicado, aparece una carrera: si ambas encuentran la caché vacía, una tarea que empezó antes puede terminar después y dejar en Redis un resultado calculado sobre un estado anterior de la base de datos. En el flujo sencillo de esta práctica normalmente no lo vas a apreciar, pero en un sistema real habría que coordinar esos recálculos.
-- **¿Y si el listener leyera una entidad JPA compartida en vez de un evento inmutable?** Si `LibrosBaratosInvalidadoEvent` no fuera un `record` inmutable, sino que el listener leyera directamente un objeto mutable compartido con el hilo que publicó, existiría el riesgo de que ese objeto cambiara mientras el listener aún lo está usando — exactamente el tipo de condición de carrera que has visto en la Actividad 3.1. La inmutabilidad del evento elimina ese riesgo por diseño.
-- **¿Y si el listener necesitara algo del contexto del hilo original, como el usuario autenticado?** No lo tendría — un hilo nuevo no hereda lo que estuviera guardado en un `ThreadLocal` (así almacena Spring Security el usuario actual), así que ese dato tendría que pasarse como parámetro explícito, nunca leerse esperando que "ya esté ahí".
+Antes de dar el warm-up por terminado, conviene considerar qué ocurre cuando coinciden varias peticiones. El ejemplo separa el recálculo de la respuesta HTTP, pero no resuelve automáticamente toda la concurrencia de la caché.
 
----
+- **Dos escrituras pueden generar dos tareas.** Si ambas encuentran la caché vacía, pueden recalcular a la vez. Además del trabajo duplicado, una tarea que consultó un estado anterior puede terminar la última y sobrescribir un resultado más reciente. `AFTER_COMMIT` evita adelantarse a la transacción que publicó cada evento, pero no ordena todos los recálculos entre sí.
+- **El evento debe transportar datos seguros de compartir.** `LibrosBaratosInvalidadoEvent` contiene un `Instant`, que es inmutable. Un `record` con una lista mutable no sería inmutable por completo. Evita pasar entidades JPA al otro hilo: además de su mutabilidad, pueden depender de una sesión y de relaciones que todavía no se han cargado.
+- **El contexto del hilo HTTP no viaja automáticamente.** Con la configuración habitual, el listener no recibe por sí solo el usuario autenticado almacenado en el `SecurityContext`. Si necesita un dato de la petición, inclúyelo explícitamente en el evento. Existen mecanismos de propagación, pero no son necesarios para este warm-up.
 
----
+Estas limitaciones se suman a la invalidación previa estudiada en la sesión anterior: una consulta concurrente también podría rellenar la caché antes del commit. Aquí interesa reconocer el riesgo y razonar cómo coordinar los recálculos, sin añadir todavía una solución compleja.
+
+!!! warning "Trabajo en memoria, sin garantía de reentrega"
+    El listener y el executor viven en la aplicación. Si esta se detiene, el trabajo pendiente puede perderse. Los eventos internos con `@Async` no ofrecen por sí solos la persistencia o la reentrega de un sistema de mensajería. Para una caché reconstruible, una consulta posterior puede recuperar el resultado que falte.
 
 ## 📈 El resultado que vas a medir
 
-| | Antes (Actividad 3.2, sin warm-up) | Después (hoy, con warm-up) |
-|---|---|---|
-| Tras crear un libro | La caché queda vacía hasta que alguien vuelve a consultar | El listener empieza a recalentarla automáticamente en segundo plano |
-| ¿Quién paga el coste de recalcular? | El primer usuario que pide el listado tras la escritura | El hilo del warm-up intenta asumir ese coste antes de que llegue la siguiente petición |
+Con el evento y el listener montados, el recálculo puede empezar en segundo plano después de cada escritura confirmada. La prueba debe comprobar tanto el **cambio de hilo** como el **efecto sobre la siguiente consulta**.
 
-Con las dos piezas montadas (evento + listener asíncrono sincronizado con el commit), el recálculo de la caché empieza automáticamente en segundo plano después de cada escritura. **Si el warm-up termina antes de la siguiente petición**, ese usuario encontrará ya el resultado en caché y no pagará el coste de recalcularlo. Si una petición llega mientras el warm-up todavía está trabajando, puede encontrar la caché aún vacía y coincidir con ese recálculo. La Actividad 3.3 lo va a demostrar esperando a que el warm-up termine y comparando después los tiempos con los obtenidos en la Actividad 3.2.
+![Comprobación del hilo y medición de la consulta tras el warm-up](img/listeners-asincronos/04-demostrar-mejora-warmup.png)
 
----
+*Figura 4. Secuencia de comprobación y medición del warm-up. Elaboración propia.*
+
+| Comprobación | Qué permite demostrar |
+|---|---|
+| Comparar el hilo de publicación con el del listener | Que el warm-up utiliza otro hilo |
+| Esperar a la traza de finalización, sin errores | Que la llamada de recálculo ha terminado |
+| Medir la consulta al listado y compararla con la sesión anterior | Que reutilizar la caché evita repetir el cálculo costoso |
+
+Los nombres concretos de los hilos dependen de la configuración. Lo relevante es distinguir el hilo HTTP del que ejecuta el listener, no exigir un prefijo concreto. En la siguiente sesión darás un nombre reconocible a los hilos del warm-up.
+
+**Si el warm-up termina antes de la siguiente petición**, esta puede encontrar ya el resultado en caché y evitar el recálculo. Si llega mientras la tarea sigue trabajando, puede encontrar la caché vacía y repetir el cálculo. La Actividad 3.3 espera unos segundos antes de medir; comprueba también la traza de fin, porque una pausa fija no garantiza por sí sola que la tarea haya terminado en cualquier equipo.
+
+Tras demostrar el comportamiento, la actividad retira el retraso artificial y las trazas temporales. La funcionalidad de caché, publicación del evento y listener permanece.
 
 ## ✅ Ideas clave
 
 ??? tip "Abrir resumen"
 
-    - `@Async` hace que Spring intercepte la llamada y despache la ejecución del método a un pool de hilos aparte — el llamador no espera a que termine.
-    - Llamar a un método `@Async` desde dentro de la misma clase (`this.metodo(...)`) hace que Spring no pueda interceptar la llamada: `@Async` se ignora en silencio y el método corre en el mismo hilo, sin ningún error que lo avise.
-    - `@TransactionalEventListener(phase = AFTER_COMMIT)` sincroniza el arranque del listener con el momento en que la transacción que publicó el evento ya ha hecho commit — evita leer datos "a medias".
-    - El retraso artificial del endpoint lento es un caso observable real del estado **TIMED_WAITING**.
-    - Publicaciones casi simultáneas pueden provocar trabajo duplicado e incluso carreras entre varios recálculos de la misma caché; un evento **inmutable** evita, por su parte, condiciones de carrera sobre los propios datos que se comparten entre hilos.
-    - Un hilo nuevo no hereda el contexto del hilo original: nada guardado en un `ThreadLocal` (como el `SecurityContext` de Spring Security) viaja solo. Por eso los datos que un método `@Async` necesita del contexto de la petición se pasan como parámetro explícito, no se leen "mágicamente" desde dentro.
+    - `@EnableAsync` activa el soporte y `@Async` envía el trabajo al executor. La llamada debe pasar por Spring para que se aplique.
+    - `AFTER_COMMIT` espera a que la escritura se confirme. Combinado con `@Async`, permite consultar desde otro hilo después del commit.
+    - Terminar una tarea no significa terminar el hilo: el executor puede reutilizarlo.
+    - Un evento inmutable facilita compartir datos, pero no coordina recálculos simultáneos ni propaga el contexto del hilo original.
+    - El warm-up adelanta el trabajo. Solo una consulta que encuentre la entrada preparada evita repetirlo.
+
+## 📚 Para ampliar
+
+La documentación oficial de Spring explica la [ejecución asíncrona y el tratamiento de excepciones](https://docs.spring.io/spring-framework/reference/integration/scheduling.html) y el comportamiento de [`@TransactionalEventListener`](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/transaction/event/TransactionalEventListener.html).
